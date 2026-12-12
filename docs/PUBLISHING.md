@@ -12,8 +12,12 @@ A separate checkout supplies report assets from the **full immutable commit SHA*
 in `docs/project.json`, currently `4d2dbdaa09e48a74a05857e38212fdc0685360d9`.
 No simulator or learning dependencies run during publication.
 
-The build copies 12 existing report directories unchanged and records every
-copied file's SHA-256 in `provenance.json`. Summary counts are read from the
+The build copies 12 existing report directories unchanged except for two
+recorded publication changes: absolute home-directory paths are rewritten to
+`~`, and each report page gets Content-Security-Policy and referrer meta tags and
+a favicon link. `provenance.json` records every copied file's SHA-256 as in the
+research commit, and for each changed file also its published SHA-256 and the
+reason. Summary counts are read from the
 committed geometry/criterion files. It verifies the source commit and all local
 HTML links. The workflow never alters historical evidence; publication and code integration
 are independently tracked.
