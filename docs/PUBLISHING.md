@@ -58,8 +58,8 @@ The build therefore fails unless every served file is accounted for:
 - report files are the blobs of the pinned research commit, changed only as
   `provenance.json` records (home paths rewritten, CSP, referrer and favicon
   tags added);
-- the only other files are `.nojekyll`, `project-data.json` and
-  `provenance.json`, both written by the build as JSON.
+- the only other files are an empty `.nojekyll` and `project-data.json` and
+  `provenance.json`, which the build writes as JSON.
 
 After that, a pattern gate (`check_site`) rejects third-party loads, scripts
 other than `assets/site.js` and the hash-pinned inline report scripts, storage,
