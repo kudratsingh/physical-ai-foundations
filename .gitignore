@@ -16,3 +16,15 @@ learning/.assets/
 learning/.runtime
 _site/
 .public-source/
+
+# Secrets, keys and large training artifacts never belong in Git
+.env*
+*.pem
+*.key
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.hdf5
+*.zip

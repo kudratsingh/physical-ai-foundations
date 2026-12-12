@@ -12,21 +12,25 @@ on:
 permissions:
   contents: read
 
+# A newer run waits for the one in flight instead of cancelling it, so a Pages
+# deploy is never stopped half-way.
 concurrency:
   group: public-docs-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+          # Full history of every branch, so the snapshot check below can see origin/main.
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
       - name: Check public scripts
@@ -41,17 +45,29 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'sha={sha}\n')
           PY
-      - uses: actions/checkout@v4
+      - name: Require the research snapshot to be on main
+        env:
+          SNAPSHOT: ${{ steps.snapshot.outputs.sha }}
+        # The full ref name: a tag called origin/main would win over the short name.
+        run: |
+          if ! git merge-base --is-ancestor "$SNAPSHOT" refs/remotes/origin/main; then
+            echo "::error::Research snapshot $SNAPSHOT is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "Research snapshot $SNAPSHOT is on origin/main"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.snapshot.outputs.sha }}
           path: .public-source
           sparse-checkout: learning/maniskill/evidence
           persist-credentials: false
-      - name: Build reports and validate local links
+      - name: Build reports, validate local links and run the same-origin gate
         run: python scripts/build_public_site.py --source .public-source --output _site
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site
+          # Keep .nojekyll in the artifact, as the v3 action did.
+          include-hidden-files: true
   deploy:
     if: github.event_name != 'pull_request'
     needs: build
@@ -65,4 +81,4 @@ jobs:
     steps:
       - name: Deploy public reports
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

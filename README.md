@@ -18,8 +18,10 @@ Latest recorded learning measurements: **October 23, 2026**. The evidence below 
 through the fixed-strength study in [PR #19](https://github.com/kudratsingh/physical-ai-foundations/pull/19).
 The original experiment commits and evidence snapshots remain available for provenance.
 
-The public hub serves 12 unchanged visual reports from the pinned research
-snapshot [`4d2dbda`](https://github.com/kudratsingh/physical-ai-foundations/tree/4d2dbdaa09e48a74a05857e38212fdc0685360d9).
+The public hub serves 12 visual reports from the pinned research
+snapshot [`4d2dbda`](https://github.com/kudratsingh/physical-ai-foundations/tree/4d2dbdaa09e48a74a05857e38212fdc0685360d9),
+with their results and text unchanged (publication only adds security headers and redacts local paths; `provenance.json`
+lists each change with both hashes).
 It includes native simulator videos, failure trajectories, protocols and evidence.
 See [integration status and scope](docs/CURRENT_STATE.md) for the distinction
 between implemented artifacts, verified results and unverified competency gates.
