@@ -1,0 +1,11 @@
+{
+  "_about": "sha256 of every file the Pages build copies from docs/ into the site, as published. The build fails if a served hub file is missing from this list or its bytes differ. Change a pin only in the same pull request as the reviewed change to the file.",
+  "sha256": {
+    "index.html": "8d903409edf0752b1819384edd08fbec3e14e96e425d01cf7b783df0953d6d24",
+    "so101.html": "908338c0920eb563daa0402f4d156115c0d4ea4a4b5248987244488c41607bca",
+    "assets/favicon.svg": "38354eadc49d704a162dcef01c9bcc1a6cb491d466de53c0dee0590ae1eed2d7",
+    "assets/project-map.svg": "63c3d91ba14c427efa9519d6a454fd8e7924a5b268350d1815519bc9ba282ba4",
+    "assets/site.css": "5e1d1ffb55fbe5aca0354d942291898749560ce60da939582856df8ca455312a",
+    "assets/site.js": "cc5cdcaaf3fed37639ebc3135c43b2616b35922b8ae4b13bdce285fc4e307be6"
+  }
+}

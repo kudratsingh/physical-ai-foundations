@@ -12,6 +12,13 @@ except for two recorded publication changes: absolute home-directory paths are
 rewritten to ``~``, and every report page gets a Content-Security-Policy meta
 tag, a referrer meta tag and a link to the hub's favicon (without one, browsers
 request /favicon.ico from the root of the shared origin, which is not ours).
+
+The gate's pattern checks guard against accidents. They are not what keeps
+unreviewed code out: ``check_artifact`` does that. Every served file must be
+either hub content whose sha256 is pinned in ``docs/publish-pins.json``, a
+report file whose bytes are the git blob at the pinned research commit (plus
+the recorded publication changes), or one of the two JSON files the build
+writes. Anything else fails the build.
 """
 
 import argparse
@@ -24,9 +31,10 @@ import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ElementTree
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 SITE_URL = "https://kudratsingh.github.io/physical-ai-foundations/"
 SITE_SCRIPT = "assets/site.js"
@@ -36,6 +44,17 @@ CSP_TEMPLATE = (
     "object-src 'none'; form-action 'none'"
 )
 REFERRER_POLICY = "strict-origin-when-cross-origin"
+# sha256 of the published bytes of every file the build copies from docs/.
+PINS_FILE = "docs/publish-pins.json"
+# Hub files the build copies from docs/ (assets/ is copied whole).
+HUB_PAGES = ("index.html", "so101.html")
+# Files the build writes itself. Both are json.dumps output: valid JSON cannot
+# call anything, so it is inert even if a page loads it as a script.
+GENERATED = {"project-data.json", "provenance.json"}
+EVIDENCE = "learning/maniskill/evidence"
+# Tree entries a report may contain: regular and executable files. A symlink
+# (120000) or a submodule (160000) fails.
+BLOB_MODES = {"100644", "100755"}
 
 # The only inline scripts allowed anywhere in the output, by page. Each is the
 # one-line seed selector of a pinned report: it toggles `hidden` on groups of
@@ -52,21 +71,37 @@ FORBIDDEN_APIS = (
     "localStorage", "sessionStorage", "document.cookie", "serviceWorker", "postMessage",
     "eval(", "new Function", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
 )
-# Further loads, connections, navigations and string-to-code calls, checked in
-# served JavaScript only (report prose may name them). The CSP blocks most of
-# them on our pages; this keeps them out of review entirely. A string scan cannot
-# catch computed access such as self["local" + "Storage"]: the one script file
-# is reviewed and the inline scripts are pinned by hash.
+# Further loads, connections, storage, messaging, navigations and string-to-code
+# calls, checked in served JavaScript only (report prose may name them). Many are
+# outside what a CSP can block. A string scan cannot catch computed access such
+# as self["local" + "Storage"]: site.js is pinned by sha256 in PINS_FILE and the
+# inline scripts by their CSP hash, so a change to either needs review.
 JS_FORBIDDEN = (
-    (re.compile(r"\b(?:Shared)?Worker\s*\("), "Worker"),
+    (re.compile(r"\b(?:Shared)?Worker\b"), "Worker"),
     (re.compile(r"\bsendBeacon\b"), "sendBeacon"),
     (re.compile(r"\bWebSocket\b"), "WebSocket"),
     (re.compile(r"\bEventSource\b"), "EventSource"),
     (re.compile(r"\bXMLHttpRequest\b"), "XMLHttpRequest"),
-    (re.compile(r"\bwindow\.open\b|\b(?:top|parent|opener)\.location\b"), "window navigation"),
-    (re.compile(r"\bdocument\.domain\b"), "document.domain"),
-    (re.compile(r"\.constructor\s*\("), "constructor call"),
-    (re.compile(r"\bset(?:Timeout|Interval)\s*\(\s*['\"`]"), "string timer"),
+    (re.compile(r"\bRTCPeerConnection\b"), "RTCPeerConnection"),
+    (re.compile(r"\bindexedDB\b"), "indexedDB"),
+    (re.compile(r"\bcaches\b"), "caches"),
+    (re.compile(r"\bcookieStore\b"), "cookieStore"),
+    (re.compile(r"\bnavigator\s*\.\s*storage\b|\bgetDirectory\b"), "navigator.storage"),
+    (re.compile(r"\b(?:Broadcast|Message)Channel\b"), "BroadcastChannel or MessageChannel"),
+    (re.compile(r"\bopen\s*\(|\bwindow\s*\.\s*open\b"), "window.open"),
+    (re.compile(r"(?<![\w$.])(?:top|parent|opener)\s*[.\[]"), "access to another window"),
+    (re.compile(r"\blocation\s*(?:=(?!=)|\.\s*(?:assign|replace|href\s*=(?!=)))|['\"`]location['\"`]"),
+     "navigation through location"),
+    (re.compile(r"\bnavigation\s*\.\s*navigate\b|\b(?:push|replace)State\b"), "history or navigation API"),
+    (re.compile(r"\bdocument\s*\.\s*domain\b|['\"`]domain['\"`]"), "document.domain"),
+    (re.compile(r"\.constructor\s*\(|\[\s*['\"`]constructor['\"`]\s*\]|\bReflect\s*\.\s*construct\b"),
+     "constructor call"),
+    (re.compile(r"\bFunction\s*\("), "Function()"),
+    # A timer whose first argument is not an inline function may be a string of code.
+    (re.compile(r"\bset(?:Timeout|Interval)\s*\(\s*(?!function\b|async\b|\(|[\w$]+\s*=>)"), "string timer"),
+    (re.compile(r"\bsetHTMLUnsafe\b|\bcreateContextualFragment\b|\bparseFromString\b|\bsrcdoc\b"),
+     "HTML parsing from a string"),
+    (re.compile(r"\bcreateElement\s*\(\s*['\"`]script"), "script element creation"),
     (re.compile(r"\bimport\s*\(|\bimportScripts\b"), "dynamic import"),
     (re.compile(r"(?:^|[;\s])(?:import|export)\s*[\w{*'\"]|\bfrom\s*['\"]", re.M), "module import"),
 )
@@ -75,8 +110,28 @@ JS_FORBIDDEN = (
 SOURCE_TAGS = {
     "script", "link", "iframe", "frame", "object", "embed", "img", "video", "audio",
     "source", "track", "image", "use", "feimage", "input",
+    # SVG elements that load from href or xlink:href (SVG 1.1 and 2).
+    "lineargradient", "radialgradient", "pattern", "filter", "textpath", "mpath", "cursor",
+    "font-face-uri", "tref", "altglyph", "glyphref", "color-profile",
 }
 SOURCE_ATTRS = ("src", "href")
+# SVG presentation attributes whose value is CSS that may hold url(). Every
+# other attribute is still searched for url().
+CSS_ATTRS = {
+    "style", "fill", "stroke", "mask", "clip-path", "filter", "marker", "marker-start",
+    "marker-mid", "marker-end", "cursor", "color-profile",
+}
+# Elements whose content Python's HTMLParser may read as raw text. Inside SVG or
+# MathML a browser parses them as markup, and a breakout tag such as <p> then
+# returns to HTML, so markup that Python treats as text would take effect.
+RAW_TEXT_TAGS = {
+    "script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes",
+    "plaintext", "noscript",
+}
+FOREIGN_TAGS = {"svg", "math"}
+# Elements whose attributes load or set policy, where a duplicate or a
+# namespaced attribute could make this gate and a browser read different values.
+STRICT_ATTR_TAGS = {"script", "link", "meta", "base"}
 # Attributes that load from or send to a URL on any element.
 URL_ATTRS = ("poster", "data", "action", "formaction", "srcset", "imagesrcset", "ping", "background")
 SRCSET_ATTRS = {"srcset", "imagesrcset"}
@@ -89,9 +144,12 @@ FORBIDDEN_TAGS = {
 }
 FORBIDDEN_ATTRS = {"srcdoc"}
 SCRIPT_SUFFIXES = {".js", ".mjs", ".cjs"}
-# Every suffix the real build serves. A browser decides what a file is from its
-# suffix (GitHub Pages sends nosniff), so anything else (.xhtml, .xml, .shtml,
-# ...) could be a document that runs script, and fails the gate.
+# Every suffix the real build serves. GitHub Pages picks the Content-Type from
+# the suffix, so anything else (.xhtml, .xml, .shtml, ...) could be a document
+# that runs script, and fails the gate. Pages sends no X-Content-Type-Options:
+# nosniff, so a page that names any of these files in <script src> would run it
+# as a script. That is why only pinned or research-commit bytes can be served
+# (check_artifact) and only site.js and hash-pinned inline scripts may appear.
 TEXT_SUFFIXES = {".html", ".css", ".js", ".json", ".jsonl", ".md", ".py", ".svg"}
 BINARY_MAGIC = {".png": (0, b"\x89PNG\r\n\x1a\n"), ".mp4": (4, b"ftyp"), ".gz": (0, b"\x1f\x8b")}
 ALLOWED_DOTFILES = {".nojekyll"}
@@ -99,17 +157,22 @@ SVG_NS = "http://www.w3.org/2000/svg"
 XLINK_NS = "http://www.w3.org/1999/xlink"
 HOME_PATH = re.compile(r"[/\\](?:users|home)[/\\]", re.I)
 HOME_PATH_BYTES = re.compile(rb"[/\\](?:users|home)[/\\]|%2f(?:users|home)%2f", re.I)
+JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 # An absolute macOS or Linux home directory, `/Users/<name>` or `/home/<name>`,
 # not preceded by a path character (`a/home/b` is left for the gate to reject).
 HOME_PREFIX = re.compile(r"(?<![\w.~/\\:-])/(?:Users|home)/[^/\s\"'<>\\]+(?=/|[\s\"'<>]|$)", re.I)
-CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})\s?|(.))", re.S)
 CSS_URL = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.I | re.S)
 CSS_STRING = re.compile(r"(['\"])(.*?)\1", re.S)
 URL_LIKE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:)?//|^(?:data|https?|ftp|file|javascript):", re.I)
 JS_FETCH = re.compile(r"\bfetch\b")
 JS_LITERAL_FETCH = re.compile(r"\bfetch\(\s*(['\"])([^'\"`\\]*)\1\s*[,)]")
-SCRIPT_TAG = re.compile(r"<(?:[\w.-]+:)?script(?=[\s/>])", re.I)
+# A <script> start tag in the raw text, with any namespace prefix (HTMLParser
+# allows any character in a tag name except these).
+SCRIPT_TAG = re.compile(r"<(?:[a-z][^\t\n\r\f />\x00]*:)?script(?=[\s/>])", re.I)
+# Characters a browser drops or rewrites in a URL but pathlib keeps; `%` because
+# a browser and unquote() decode escapes differently.
+URL_SPECIAL = re.compile(r"[\\%\x00-\x20\x7f]")
 # Comment and marked-section forms that Python's HTMLParser (3.12, 3.13) reads
 # differently from a browser: `<!-->` closes at once in a browser but hides the
 # markup after it from Python.
@@ -151,23 +214,36 @@ def first_values(pairs):
 class PageScan(HTMLParser):
     """Collect the elements, scripts and styles of one HTML document.
 
-    Tag and attribute names are reduced to their local name (see local_name).
+    Tag and attribute names are reduced to their local name (see local_name);
+    `raw` keeps the names as written, for the checks that need them.
     """
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.tags = []  # (tag, [(attribute, value), ...]) in document order
-        self.scripts = []  # (src or None, inline text)
+        self.raw = []  # (tag as written, [attribute as written, ...]), parallel to tags
+        self.scripts = []  # (src or None, inline text, has href or xlink:href)
         self.styles = []
+        # Raw-text elements opened after the first <svg> or <math>. The nesting
+        # this parser sees can differ from a browser's (a browser leaves foreign
+        # content on a breakout tag but ignores some end tags), so everything
+        # after the first one counts.
+        self.raw_text_after_foreign = []
+        self._foreign = False
         self._script = None
         self._style = None
 
     def handle_starttag(self, tag, attrs):
-        tag = local_name(tag)
+        raw_tag, tag = tag, local_name(tag)
         pairs = [(local_name(key), value or "") for key, value in attrs]
         self.tags.append((tag, pairs))
+        self.raw.append((raw_tag, [key for key, value in attrs]))
+        if self._foreign and tag in RAW_TEXT_TAGS:
+            self.raw_text_after_foreign.append(tag)
+        if tag in FOREIGN_TAGS:
+            self._foreign = True
         if tag == "script":
-            self._script = (first_values(pairs).get("src"), [])
+            self._script = (first_values(pairs).get("src"), [], "href" in dict(pairs))
         elif tag == "style":
             self._style = []
 
@@ -184,7 +260,7 @@ class PageScan(HTMLParser):
     def handle_endtag(self, tag):
         tag = local_name(tag)
         if tag == "script" and self._script is not None:
-            self.scripts.append((self._script[0], "".join(self._script[1])))
+            self.scripts.append((self._script[0], "".join(self._script[1]), self._script[2]))
             self._script = None
         elif tag == "style" and self._style is not None:
             self.styles.append("".join(self._style))
@@ -193,7 +269,7 @@ class PageScan(HTMLParser):
     def close(self):
         super().close()
         if self._script is not None:  # an unterminated <script> still counts
-            self.scripts.append((self._script[0], "".join(self._script[1])))
+            self.scripts.append((self._script[0], "".join(self._script[1]), self._script[2]))
             self._script = None
 
 
@@ -263,21 +339,34 @@ def inject_meta(html, inline_hashes, favicon):
     return html[:match.end()] + tags + html[match.end():]
 
 
-def publish_report(origin, target, output):
+def publish_report(origin, target, output, snapshot):
     """Copy one report directory, apply the publication changes, record hashes.
 
-    `sha256` and `bytes` are always those of the file in the research commit, so
-    the record stays checkable against it. A changed file also records its
-    published hash and size and the reason for each change.
+    `snapshot` is snapshot_tree() for this report's directory at the research
+    commit. Every copied file must be a regular blob there with exactly these
+    bytes, and every blob there must be copied, so nothing from outside the
+    commit (an untracked file, a symlink target, a checkout-time conversion) can
+    be published. `sha256` and `bytes` are those of the file in the research
+    commit. A changed file also records its published hash and size and the
+    reason for each change.
     """
-    if any(p.is_symlink() for p in origin.rglob("*")):
+    if origin.is_symlink() or any(p.is_symlink() for p in origin.rglob("*")):
         raise ValueError("Public report source must not contain symlinks")
+    object_format, tree = snapshot
     shutil.copytree(origin, target)
     records = []
+    copied = set()
     for file in sorted(target.rglob("*")):
         if not file.is_file():
             continue
         source = file.read_bytes()
+        name = file.relative_to(target).as_posix()
+        entry = tree.get(name)
+        if entry is None or entry[0] not in BLOB_MODES or entry[1] != "blob":
+            raise ValueError(f"{origin / name}: not a regular file in the research commit")
+        if git_blob_id(source, object_format) != entry[2]:
+            raise ValueError(f"{origin / name}: bytes differ from the blob in the research commit")
+        copied.add(name)
         record = {
             "path": file.relative_to(output).as_posix(),
             "sha256": sha256(source),
@@ -294,7 +383,7 @@ def publish_report(origin, target, output):
                 changes.append(HOME_REDACTION)
             if suffix == ".html":
                 scan = scan_markup(text)
-                hashes = {script_hash(body) for src, body in scan.scripts if src is None}
+                hashes = {script_hash(body) for src, body, href in scan.scripts if src is None and not href}
                 favicon = Path(os.path.relpath(output / FAVICON, file.parent)).as_posix()
                 text = inject_meta(text, hashes, favicon)
                 changes.append(META_INJECTION)
@@ -307,7 +396,39 @@ def publish_report(origin, target, output):
                 "changes": changes,
             })
         records.append(record)
+    missing = sorted(set(tree) - copied)
+    if missing:
+        raise ValueError(f"{origin}: files in the research commit missing from the checkout: {missing[:5]}")
     return records
+
+
+def git_blob_id(data, object_format):
+    """The id git gives a blob with these bytes (sha1 or sha256 repositories)."""
+    return hashlib.new(object_format, b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def snapshot_tree(source, commit, directory):
+    """Every tree entry under `directory` at `commit`, keyed by path relative to it.
+
+    Returns (object format, {path: (mode, type, object id)}). Reads trees only,
+    so it works in a sparse, blob-filtered checkout.
+    """
+    object_format = subprocess.check_output(
+        ["git", "-C", str(source), "rev-parse", "--show-object-format"], text=True
+    ).strip()
+    listing = subprocess.check_output(
+        ["git", "-C", str(source), "ls-tree", "-r", "-z", "--full-tree", commit, "--", directory]
+    )
+    entries = {}
+    prefix = directory.rstrip("/") + "/"
+    for item in listing.split(b"\0"):
+        if not item:
+            continue
+        meta, _, path = item.partition(b"\t")
+        mode, kind, oid = meta.decode().split()
+        path = path.decode("utf-8", "surrogateescape")
+        entries[path[len(prefix):] if path.startswith(prefix) else path] = (mode, kind, oid)
+    return object_format, entries
 
 
 def squash(value):
@@ -325,7 +446,8 @@ def external(value):
 
 
 def script_url(value):
-    return squash(value).lower().startswith(("javascript:", "vbscript:"))
+    """javascript:, vbscript: and data: URLs, which run or carry a document."""
+    return squash(value).lower().startswith(("javascript:", "vbscript:", "data:"))
 
 
 def srcset_urls(value):
@@ -339,17 +461,53 @@ def css_unescape(match):
     return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "�"
 
 
-def css_problems(css, where):
-    """url() values and quoted URLs (@import, image-set) with a scheme or host."""
-    css = CSS_ESCAPE.sub(css_unescape, CSS_COMMENT.sub("", css))
+def strip_css_comments(css):
+    """Remove /* ... */ comments as a CSS tokenizer does.
+
+    A `/*` inside a string or after a backslash does not start a comment.
+    """
+    out = []
+    i, n, quote = 0, len(css), None
+    while i < n:
+        char = css[i]
+        if char == "\\":
+            out.append(css[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if char in (quote, "\n"):  # a newline ends an unterminated string
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif css.startswith("/*", i):
+            end = css.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def css_problems(css, where, strings=True):
+    """url() values and, when `strings`, quoted URLs (@import, image-set) with a scheme or host.
+
+    Checked with comments removed as a browser removes them, and also with the
+    comments left in, so a tokenizer disagreement can only cause a false alarm.
+    """
     problems = []
-    for match in CSS_URL.finditer(css):
-        if external(match.group(2)):
-            problems.append(f"{where}: CSS url() with a scheme or host: {match.group(2)[:80]}")
-    for match in CSS_STRING.finditer(css):
-        if URL_LIKE.match(squash(match.group(2))):
-            problems.append(f"{where}: CSS string URL (@import, image-set) with a scheme or host: {match.group(2)[:80]}")
-    return problems
+    for text in dict.fromkeys((strip_css_comments(css), css)):
+        text = CSS_ESCAPE.sub(css_unescape, text)
+        for match in CSS_URL.finditer(text):
+            if external(match.group(2)):
+                problems.append(f"{where}: CSS url() with a scheme or host: {match.group(2)[:80]}")
+        if not strings:
+            continue
+        for match in CSS_STRING.finditer(text):
+            if URL_LIKE.match(squash(match.group(2))):
+                problems.append(
+                    f"{where}: CSS string URL (@import, image-set) with a scheme or host: {match.group(2)[:80]}"
+                )
+    return list(dict.fromkeys(problems))
 
 
 def js_problems(js, where):
@@ -371,24 +529,30 @@ def api_problems(text, where):
     return [f"{where}: forbidden API `{name}`" for name in FORBIDDEN_APIS if name in text]
 
 
-def tag_problems(rel, tags):
-    """Element-level problems shared by HTML pages and SVG images."""
+def tag_problems(rel, tags, svg=False):
+    """Element-level problems shared by HTML pages and SVG images.
+
+    In an SVG image (`svg`), href on any element other than <a> loads something.
+    """
     problems = []
     for tag, pairs in tags:
         attrs = first_values(pairs)
         if tag in FORBIDDEN_TAGS:
             problems.append(f"{rel}: <{tag}> is not allowed")
         rel_values = attrs.get("rel", "").lower().split()
+        loads = tag in SOURCE_TAGS or (svg and tag != "a")
         for key, value in pairs:
             if key in FORBIDDEN_ATTRS:
                 problems.append(f"{rel}: {key} attribute on <{tag}> is not allowed")
             if key.startswith("on"):
                 problems.append(f"{rel}: inline event handler {key} on <{tag}>")
             if key in SOURCE_ATTRS + URL_ATTRS and script_url(value):
-                problems.append(f"{rel}: javascript: URL in {key} on <{tag}>")
-            if key == "style":
-                problems.extend(css_problems(value, f"{rel} <{tag} style>"))
-            if key in SOURCE_ATTRS and tag in SOURCE_TAGS and external(value):
+                problems.append(f"{rel}: javascript: URL or data: URL in {key} on <{tag}>")
+            if key in CSS_ATTRS or key.startswith("marker"):
+                problems.extend(css_problems(value, f"{rel} <{tag} {key}>"))
+            elif "url" in value.lower() or "\\" in value:
+                problems.extend(css_problems(value, f"{rel} <{tag} {key}>", strings=False))
+            if key in SOURCE_ATTRS and loads and external(value):
                 if tag == "link" and key == "href" and rel_values == ["canonical"] and value.startswith(SITE_URL):
                     continue  # names this site's own address and is never fetched
                 problems.append(f"{rel}: <{tag} {key}> with a scheme or host: {value[:80]}")
@@ -399,6 +563,46 @@ def tag_problems(rel, tags):
     return problems
 
 
+def script_src_problem(file, rel, src, output):
+    """Why `src` may load something other than this site's assets/site.js, or None.
+
+    Resolved both as a browser resolves the URL from the page's address and as
+    a path in the output, and both must name assets/site.js.
+    """
+    if URL_SPECIAL.search(src):
+        return "a backslash, percent sign, space or control character"
+    if external(src):
+        return "a scheme or host"
+    url = urlsplit(urljoin(SITE_URL + rel, src))
+    if f"{url.scheme}://{url.netloc}{url.path}" != SITE_URL + SITE_SCRIPT:
+        return f"it resolves to {url.path} on the shared origin"
+    if (file.parent / urlsplit(src).path).resolve() != (output / SITE_SCRIPT).resolve():
+        return "it names another file in the output"
+    return None
+
+
+def markup_problems(rel, scan):
+    """Markup that this parser and a browser could read differently."""
+    problems = []
+    for (tag, pairs), (raw_tag, raw_keys) in zip(scan.tags, scan.raw):
+        if ":" in raw_tag:
+            problems.append(f"{rel}: namespaced element <{raw_tag[:40]}> (a browser does not read it as <{tag}>)")
+        if tag in STRICT_ATTR_TAGS:
+            keys = [key for key, value in pairs]
+            if len(set(keys)) != len(keys):
+                problems.append(f"{rel}: duplicate attribute on <{tag}>")
+            if any(":" in key for key in raw_keys):
+                problems.append(f"{rel}: namespaced attribute on <{tag}>")
+        if tag == "script" and "href" in dict(pairs):
+            problems.append(f"{rel}: href or xlink:href on <script> (an SVG script loads from it)")
+    if scan.raw_text_after_foreign:
+        names = ", ".join(f"<{tag}>" for tag in dict.fromkeys(scan.raw_text_after_foreign))
+        problems.append(
+            f"{rel}: {names} after an inline <svg> or <math> (a browser may parse its content as markup)"
+        )
+    return problems
+
+
 def html_problems(file, rel, text, output, allowed_inline):
     """Problems in one HTML page."""
     problems = []
@@ -406,15 +610,18 @@ def html_problems(file, rel, text, output, allowed_inline):
         problems.append(f"{rel}: <!-->, <!--->, --!> or <![ (read differently by browsers and this gate)")
     scan = scan_markup(text)
     problems.extend(tag_problems(rel, scan.tags))
+    problems.extend(markup_problems(rel, scan))
     if len(SCRIPT_TAG.findall(text)) != len(scan.scripts):
         problems.append(f"{rel}: the raw text has more <script> tags than the parsed page")
 
     inline_hashes = set()
-    for src, body in scan.scripts:
+    for src, body, href in scan.scripts:
         if src is not None:
-            resolved = (file.parent / unquote(urlsplit(src).path)).resolve()
-            if external(src) or resolved != (output / SITE_SCRIPT).resolve():
-                problems.append(f"{rel}: <script src> other than {SITE_SCRIPT}: {src[:80]}")
+            reason = script_src_problem(file, rel, src, output)
+            if reason:
+                problems.append(f"{rel}: <script src> other than {SITE_SCRIPT} ({reason}): {src[:80]}")
+            continue
+        if href:  # a load, not an inline script; markup_problems reports it
             continue
         digest = script_hash(body)
         if digest not in allowed_inline:
@@ -483,7 +690,7 @@ def svg_problems(rel, text):
             problems.append(f"{rel}: <script> in an SVG image")
         elif name == "style":
             problems.extend(css_problems("".join(element.itertext()), f"{rel} <style>"))
-    problems.extend(tag_problems(rel, tags))
+    problems.extend(tag_problems(rel, tags, svg=True))
     problems.extend(api_problems(text, rel))
     return problems
 
@@ -538,6 +745,8 @@ def check_site(output, inline_scripts=None):
                 problems.append(f"{rel}: content is not a {suffix} file")
             elif suffix == ".gz":
                 problems.extend(gzip_problems(file, rel))
+            elif HOME_PATH_BYTES.search(data):
+                problems.append(f"{rel}: contains a /Users/ or /home/ path (in the binary data)")
             continue
         if suffix not in TEXT_SUFFIXES:
             problems.append(f"{rel}: suffix {suffix or '(none)'} is not one this site serves")
@@ -546,7 +755,8 @@ def check_site(output, inline_scripts=None):
         if text is None:
             problems.append(f"{rel}: text file is not UTF-8 or contains a NUL byte")
             continue
-        if HOME_PATH.search(text) or HOME_PATH.search(unquote(text)):
+        decoded = JSON_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), unescape(text))
+        if any(HOME_PATH.search(form) for form in (text, unquote(text), decoded)):
             problems.append(f"{rel}: contains a /Users/ or /home/ path")
         if suffix == ".html":
             allowed = set(inline_scripts.get(rel, ()))
@@ -563,6 +773,80 @@ def check_site(output, inline_scripts=None):
             "Same-origin gate failed (this site shares kudratsingh.github.io with other sites):\n  "
             + "\n  ".join(problems)
         )
+
+
+def load_pins(path):
+    """{served path: sha256 of the published bytes} from PINS_FILE."""
+    pins = read(path)["sha256"]
+    for rel, digest in pins.items():
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or rel.startswith(("/", "reports/")) or ".." in rel.split("/"):
+            raise ValueError(f"{PINS_FILE}: bad pin {rel!r}")
+    return pins
+
+
+def check_artifact(output, records, pins):
+    """Fail unless every served file is accounted for.
+
+    Each file must be one of: `.nojekyll` (empty), a file the build writes
+    (GENERATED, valid JSON), a report file recorded in `records` with exactly
+    its recorded published bytes, or hub content whose sha256 equals its pin.
+    A pinned or recorded file that is not served also fails, so both lists stay exact.
+    """
+    output = Path(output).resolve()
+    reports = {}
+    for record in records:
+        if not record["path"].startswith("reports/"):
+            raise ValueError(f"report record outside reports/: {record['path']}")
+        reports[record["path"]] = record.get("published_sha256", record["sha256"])
+    problems = []
+    served = set()
+    for file in sorted(output.rglob("*")):
+        rel = file.relative_to(output).as_posix()
+        if file.is_dir() and not file.is_symlink():
+            continue
+        served.add(rel)
+        if file.is_symlink() or not file.is_file():
+            problems.append(f"{rel}: not a regular file")
+            continue
+        data = file.read_bytes()
+        digest = sha256(data)
+        if rel in ALLOWED_DOTFILES:
+            if data:
+                problems.append(f"{rel}: must be empty")
+        elif rel in GENERATED:
+            try:
+                json.loads(data.decode("utf-8"))
+            except ValueError:
+                problems.append(f"{rel}: file written by the build is not valid JSON")
+        elif rel in reports:
+            if digest != reports[rel]:
+                problems.append(f"{rel}: bytes differ from those recorded in provenance.json")
+        elif rel in pins:
+            if digest != pins[rel]:
+                problems.append(
+                    f"{rel}: sha256 {digest} does not match its pin in {PINS_FILE}. Review the change, "
+                    "then update the pin in the same pull request."
+                )
+        else:
+            problems.append(
+                f"{rel}: neither pinned hub content nor a report file from the research commit. If it is new "
+                f"hub content, review it and add its sha256 ({digest}) to {PINS_FILE} in the same pull request."
+            )
+    for rel in sorted(set(pins) - served):
+        problems.append(f"{rel}: pinned in {PINS_FILE} but not served; remove the pin")
+    for rel in sorted(set(reports) - served):
+        problems.append(f"{rel}: recorded in provenance.json but not served")
+    if problems:
+        raise ValueError("Publication check failed:\n  " + "\n  ".join(problems))
+
+
+def report_origin(source, directory, evidence=EVIDENCE):
+    """The report directory in the research checkout, with no symlink on the way to it."""
+    origin = Path(source) / evidence / directory
+    # resolve() follows every symlink, so any symlinked component changes the path.
+    if origin.resolve() != Path(source).resolve() / evidence / directory:
+        raise ValueError(f"Report path leaves the research checkout or passes a symlink: {origin}")
+    return origin
 
 
 def study(evidence, folder, arms):
@@ -595,21 +879,23 @@ def build(source, output):
     output = output.resolve()
     if output.exists():
         raise FileExistsError("Use a new output directory; existing sites are preserved")
+    pins = load_pins(root / PINS_FILE)
     output.mkdir(parents=True)
-    shutil.copy2(root / "docs/index.html", output / "index.html")
-    shutil.copy2(root / "docs/so101.html", output / "so101.html")
+    for name in HUB_PAGES:
+        shutil.copy2(root / "docs" / name, output / name)
     shutil.copytree(root / "docs/assets", output / "assets")
     (output / ".nojekyll").touch()
-    evidence = source / "learning/maniskill/evidence"
+    evidence = source / EVIDENCE
     copied = []
     for report in project["reports"]:
         for key in ("slug", "directory"):
             if not re.fullmatch(r"[a-z0-9_-]+", report[key]):
                 raise ValueError("Invalid report path component")
-        origin = evidence / report["directory"]
+        origin = report_origin(source, report["directory"])
         if not (origin / "index.html").is_file():
             raise ValueError(f"Missing report: {origin}")
-        copied.extend(publish_report(origin, output / "reports" / report["slug"], output))
+        snapshot = snapshot_tree(source, expected, f"{EVIDENCE}/{report['directory']}")
+        copied.extend(publish_report(origin, output / "reports" / report["slug"], output, snapshot))
     changed = sum("changes" in record for record in copied)
     data = dict(project)
     data["retention"] = study(evidence, "actor_retention", ["baseline", "anchored"])
@@ -634,10 +920,12 @@ def build(source, output):
             if not target.is_relative_to(output) or not target.exists():
                 raise ValueError(f"Broken local link: {page.relative_to(output)} -> {href}")
             checked += 1
+    check_artifact(output, copied, pins)
     check_site(output)
     print(
         f"Built {len(project['reports'])} reports ({changed} files changed for publication, "
         f"recorded in provenance.json); checked {checked} local HTML links; "
+        f"{len(pins)} hub files match their pins; every report file matches the research commit; "
         f"same-origin gate passed; source {actual}"
     )
 
