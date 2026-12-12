@@ -6,7 +6,7 @@ documentation. Historical experiment snapshots remain pinned for reproducibility
 `docs/CURRENT_STATE.md` before describing integration or research status.
 
 ## Layout
-- `docs/` — public landing hub, current state, experiment ledger and pinned report manifest.
+- `docs/` — public landing hub, current state, experiment ledger, pinned report manifest and hub file pins (`publish-pins.json`).
 - `scripts/build_public_site.py` — standard-library publication from the exact research commit; no training.
 - `notes/` — written-in-own-words theory notes (C-space, frames, SE(3))
 - `math/` — NumPy rotation/transform functions (no library wrappers)
