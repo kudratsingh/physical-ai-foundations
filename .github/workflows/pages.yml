@@ -48,8 +48,9 @@ jobs:
       - name: Require the research snapshot to be on main
         env:
           SNAPSHOT: ${{ steps.snapshot.outputs.sha }}
+        # The full ref name: a tag called origin/main would win over the short name.
         run: |
-          if ! git merge-base --is-ancestor "$SNAPSHOT" origin/main; then
+          if ! git merge-base --is-ancestor "$SNAPSHOT" refs/remotes/origin/main; then
             echo "::error::Research snapshot $SNAPSHOT is not an ancestor of origin/main"
             exit 1
           fi
