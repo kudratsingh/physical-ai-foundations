@@ -19,7 +19,8 @@ a favicon link. `provenance.json` records every copied file's SHA-256 as in the
 research commit, and for each changed file also its published SHA-256 and the
 reason. Summary counts are read from the
 committed geometry/criterion files. It verifies the source commit and all local
-HTML links. The workflow never alters historical evidence; publication and code integration
+HTML links. The workflow never alters the historical evidence in Git: the published
+copies differ from it only as `provenance.json` records. Publication and code integration
 are independently tracked.
 
 To preview locally, use an exact checkout of the declared research commit:
@@ -44,11 +45,16 @@ The repository homepage points to the deployed hub.
 
 1. Verify the live default branch, PR states and the new evidence commit.
 2. Update `docs/project.json` with a full commit SHA and explicit report paths.
+   The commit must already be on main (an ancestor of `origin/main`), or the
+   Pages build fails.
 3. Reconcile the README, CURRENT_STATE and EXPERIMENTS pages with actual outcomes.
    Keep primary finals, validation-selected results, test reset lists, and
    historical reproducibility caveats separate.
 4. Build the hub. Review study switching, selected-checkpoint columns, report
-   search, native videos, narrow-screen layout and all local links.
+   search, native videos, narrow-screen layout and all local links. A new or
+   edited inline report script fails the build's same-origin gate until it is
+   reviewed and its CSP hash is added to `INLINE_SCRIPTS` in
+   `scripts/build_public_site.py`.
 5. Open a documentation PR, require passing checks, and publish through main.
    Verify the live page, reports, data and deployment before claiming completion.
 
