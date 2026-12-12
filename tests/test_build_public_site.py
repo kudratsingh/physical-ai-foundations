@@ -95,8 +95,9 @@ EXTERNAL = ["https://cdn.example.com/x", "//cdn.example.com/x", "http://cdn.exam
     '<video><track src="{u}"></video>',
     '<form action="{u}"></form>',
     '<button formaction="{u}">x</button>',
-    '<base href="{u}">',
+    '<input type="image" src="{u}">',
     '<svg><image href="{u}"/></svg>',
+    '<svg><image xlink:href="{u}"/></svg>',
 ])
 def test_element_source_with_scheme_or_host_fails(site, markup, url):
     (site / "index.html").write_text(page(body=markup.format(u=url)))
@@ -152,7 +153,7 @@ def test_css_url_in_style_attribute_fails(site, css):
 ])
 def test_js_loads_with_scheme_or_host_fail(site, js):
     (site / "assets/site.js").write_text(js + "\n")
-    with pytest.raises(ValueError, match="scheme or host"):
+    with pytest.raises(ValueError, match="scheme or host|forbidden in served JavaScript|fetch\\(\\)"):
         gate(site)
 
 
@@ -186,7 +187,7 @@ def test_extra_script_files_fail(site, name):
 
 def test_svg_with_script_fails(site):
     (site / "assets/favicon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>')
-    with pytest.raises(ValueError, match="inline allowlist"):
+    with pytest.raises(ValueError, match="<script> in an SVG image"):
         gate(site)
 
 
@@ -354,3 +355,216 @@ def test_real_build_from_the_pinned_snapshot_passes(tmp_path):
     assert {r["path"] for r in changed if bps.HOME_REDACTION in r["changes"]} == {
         "reports/pickcube-baselines/data_provenance.json",
     }
+
+
+# Gate bypasses found in review. Each case passed the first version of the gate.
+
+PROBE = '<script>self.x = 1</script><script src="https://cdn.example.com/x.js"></script>'
+
+
+@pytest.mark.parametrize("name, data", [
+    ("index.html", page(body="<!-- \xff -->" + PROBE).encode("latin-1")),
+    ("index.html", page(body="<!-- \x00 -->" + PROBE).encode()),
+    ("assets/site.js", b'//\x00\nfetch("https://cdn.example.com/")\n'),
+    ("assets/favicon.svg", '<svg xmlns="http://www.w3.org/2000/svg"><!-- \xff --><script>1</script></svg>'.encode("latin-1")),
+    ("reports/r/u.html", "<script>self.x = 1</script>".encode("utf-16")),
+    ("reports/r/notes.md", "path /Users/someone/x \xe9".encode("latin-1")),
+])
+def test_text_files_must_be_utf8_without_nul(site, name, data):
+    (site / name).write_bytes(data)
+    with pytest.raises(ValueError, match="not UTF-8 or contains a NUL byte"):
+        gate(site)
+
+
+@pytest.mark.parametrize("name", [
+    "reports/r/x.xhtml", "reports/r/x.xht", "reports/r/x.xml", "reports/r/x.shtml", "reports/r/x.htm",
+    "reports/r/x.txt", "reports/r/x.wasm", "reports/r/README",
+])
+def test_suffixes_outside_the_allowlist_fail(site, name):
+    (site / name).write_text('<html xmlns="http://www.w3.org/1999/xhtml"><body><script>self.x = 1</script></body></html>')
+    with pytest.raises(ValueError, match="is not one this site serves"):
+        gate(site)
+
+
+@pytest.mark.parametrize("name", ["reports/r/v.mp4", "reports/r/p.png", "reports/r/d.jsonl.gz"])
+def test_binary_files_must_match_their_suffix(site, name):
+    (site / name).write_bytes(page(body="<script>self.x = 1</script>").encode())
+    with pytest.raises(ValueError, match="content is not a"):
+        gate(site)
+
+
+def test_home_paths_inside_gzip_data_fail(site):
+    import gzip
+    (site / "reports/r/clean.jsonl.gz").write_bytes(gzip.compress(b'{"ok": true}\n' * 1000))
+    gate(site)
+    (site / "reports/r/d.jsonl.gz").write_bytes(gzip.compress(b'{"a": 1}\n' * 200000 + b'{"p": "/Users/someone/x"}\n'))
+    with pytest.raises(ValueError, match="inside the gzip data"):
+        gate(site)
+
+
+def test_truncated_gzip_fails(site):
+    import gzip
+    (site / "reports/r/d.jsonl.gz").write_bytes(gzip.compress(b'{"a": 1}\n' * 1000)[:40])
+    with pytest.raises(ValueError, match="not a readable gzip file"):
+        gate(site)
+
+
+@pytest.mark.parametrize("path", ["/users/someone/x", "%2FUsers%2Fsomeone%2Fx", "file:///Users/someone/x"])
+def test_other_home_path_forms_fail(site, path):
+    (site / "reports/r/data.json").write_text(json.dumps({"p": path}) + "\n")
+    with pytest.raises(ValueError, match="/Users/ or /home/"):
+        gate(site)
+
+
+def test_lowercase_home_paths_are_redacted():
+    assert bps.redact_home_paths('"/users/alice/x"')[0] == '"~/x"'
+
+
+METAS = (
+    f'<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{CSP}">'
+    '<meta name="referrer" content="strict-origin-when-cross-origin">'
+)
+
+
+@pytest.mark.parametrize("html", [
+    f"<!doctype html><html><p>x</p>{METAS}<p>y</p></html>",  # head closed by body content: CSP ignored
+    f"<!doctype html><html><head><noscript>{METAS}</noscript></head><body></body></html>",
+    f"<!doctype html><html><head><title>{METAS}</title></head><body></body></html>",
+    f"<!doctype html><html><head><title>t</title>{METAS}</head><body></body></html>",
+    f"<html><head>{METAS}</head><body></body></html>",  # no doctype
+    f"<p>x</p><!doctype html><html><head>{METAS}</head></html>",
+    METAS.replace("><meta http", '><meta name="viewport" content="x"><meta http')
+    .join(["<!doctype html><html><head>", "</head></html>"]),
+])
+def test_csp_meta_must_open_the_head(site, html):
+    (site / "index.html").write_text(html)
+    with pytest.raises(ValueError, match="must begin with <!doctype html>"):
+        gate(site)
+
+
+def test_csp_meta_may_follow_whitespace_and_html_and_head_tags(site):
+    (site / "index.html").write_text(
+        '<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="utf-8" />\n'
+        f'  <meta http-equiv="Content-Security-Policy" content="{CSP}">\n'
+        '  <meta name="referrer" content="strict-origin-when-cross-origin">\n<title>t</title></head><body></body></html>'
+    )
+    gate(site)
+
+
+@pytest.mark.parametrize("markup, message", [
+    ('<base href="/other-repo/">', "<base> is not allowed"),
+    ('<iframe srcdoc="&lt;script&gt;self.x=1&lt;/script&gt;"></iframe>', "srcdoc attribute"),
+    ("<noscript><p>x</p></noscript>", "<noscript> is not allowed"),
+    ('<meta http-equiv="refresh" content="0;url=https://example.org/">', "http-equiv> other than the CSP"),
+    ('<svg><a><set attributeName="href" to="javascript:alert(1)"/></a></svg>', "<set> is not allowed"),
+])
+def test_markup_the_gate_cannot_vouch_for_fails(site, markup, message):
+    (site / "index.html").write_text(page(body=markup))
+    with pytest.raises(ValueError, match=message):
+        gate(site)
+
+
+def test_base_before_the_charset_fails(site):
+    (site / "index.html").write_text(page().replace("<head>", '<head><base href="/other-repo/">'))
+    with pytest.raises(ValueError, match="<base> is not allowed"):
+        gate(site)
+
+
+@pytest.mark.parametrize("markup", [
+    '<!--> <script src="/other-repo/x.js"></script> -->',
+    '<!---> <script src="/other-repo/x.js"></script> -->',
+    '<!-- x --!> <script src="/other-repo/x.js"></script> -->',
+    '<![CDATA[ x > <script src="/other-repo/x.js"></script> ]]>',
+])
+def test_comment_forms_read_differently_by_browsers_fail(site, markup):
+    (site / "index.html").write_text(page(body=markup))
+    with pytest.raises(ValueError, match="read differently by browsers"):
+        gate(site)
+
+
+def test_raw_script_tags_must_match_the_parsed_page(site):
+    (site / "index.html").write_text(page(body='<p title="<script src=/other-repo/x.js>">x</p>'))
+    with pytest.raises(ValueError, match="more <script> tags than the parsed page"):
+        gate(site)
+
+
+@pytest.mark.parametrize("href", ["java&#9;script:alert(1)", "java\nscript:alert(1)", " JAVASCRIPT:alert(1)"])
+def test_javascript_urls_with_stripped_characters_fail(site, href):
+    (site / "index.html").write_text(page(body=f'<a href="{href}">x</a>'))
+    with pytest.raises(ValueError, match="javascript: URL"):
+        gate(site)
+
+
+SVG = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg">{}</svg>'
+
+
+@pytest.mark.parametrize("svg, message", [
+    (SVG.format("<s:script>self.x=1</s:script>"), "<script> in an SVG image"),
+    (SVG.format('<foreignObject><h:script xmlns:h="http://www.w3.org/1999/xhtml">1</h:script></foreignObject>'),
+     "outside the SVG namespace"),
+    ('<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY x "&#60;script&#62;1&#60;/script&#62;">]>'
+     '<svg xmlns="http://www.w3.org/2000/svg">&x;</svg>', "DOCTYPE, ENTITY"),
+    ('<?xml-stylesheet type="text/xsl" href="x.xsl"?><svg xmlns="http://www.w3.org/2000/svg"/>', "processing instruction"),
+    ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:q="http://www.w3.org/1999/xlink">'
+     '<image q:href="https://cdn.example.com/a.png"/></svg>', "scheme or host"),
+    (SVG.format('<a><set attributeName="href" to="javascript:alert(1)"/></a>'), "<set> is not allowed"),
+    (SVG.format('<a href="java&#10;script:alert(1)"><text>x</text></a>'), "javascript: URL"),
+    (SVG.format('<rect s:onclick="x()"/>'), "inline event handler"),
+    ('<svg xmlns="http://www.w3.org/2000/svg"><rect></svg>', "not well-formed"),
+])
+def test_svg_bypasses_fail(site, svg, message):
+    (site / "assets/favicon.svg").write_text(svg)
+    with pytest.raises(ValueError, match=message):
+        gate(site)
+
+
+@pytest.mark.parametrize("css", [
+    '@import/**/"https://cdn.example.com/x.css";',
+    "body{background:url(\\68ttps://cdn.example.com/x.png)}",
+    'body{background-image:image-set("https://cdn.example.com/x.png" 1x)}',
+])
+def test_css_obfuscated_urls_fail(site, css):
+    (site / "assets/site.css").write_text(css)
+    with pytest.raises(ValueError, match="CSS"):
+        gate(site)
+
+
+@pytest.mark.parametrize("js", [
+    'import("/other-repo/x.js")',
+    'new Worker("/other-repo/w.js")',
+    'navigator.sendBeacon("https://api.example.com/", "x")',
+    'new WebSocket("wss://api.example.com/")',
+    'new EventSource("/x")',
+    "new XMLHttpRequest()",
+    'fetch(new URL("https://api.example.com/"))',
+    'fetch(/*x*/"https://api.example.com/")',
+    'fetch(url)',
+    'setTimeout("x()")',
+    "(()=>{}).constructor('return 1')()",
+    'window.open("https://example.org/")',
+    'top.location = "https://example.org/"',
+])
+def test_js_lint_rules_fail(site, js):
+    (site / "assets/site.js").write_text(js + "\n")
+    with pytest.raises(ValueError, match="forbidden in served JavaScript|fetch\\(\\)"):
+        gate(site)
+
+
+def test_publish_report_rejects_undecodable_text(tmp_path):
+    origin = tmp_path / "evidence/study"
+    origin.mkdir(parents=True)
+    (origin / "index.html").write_bytes(b'<!doctype html><meta charset="utf-8"><!-- \xff --><script>1</script>')
+    output = tmp_path / "site"
+    output.mkdir()
+    with pytest.raises(ValueError, match="not UTF-8"):
+        bps.publish_report(origin, output / "reports/r", output)
+
+
+@pytest.mark.parametrize("html", [
+    '<!doctype html><html><p>x</p><meta charset="utf-8"></html>',
+    '<!doctype html><html><head><noscript><meta charset="utf-8"></noscript></head></html>',
+    '<html><meta charset="utf-8"></html>',
+])
+def test_injection_only_at_the_start_of_the_head(html):
+    with pytest.raises(ValueError, match="must begin with <!doctype html>"):
+        bps.inject_meta(html, set(), "favicon.svg")
